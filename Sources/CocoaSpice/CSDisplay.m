@@ -26,6 +26,7 @@
 #import <spice-client.h>
 #import <spice/protocol.h>
 #import <IOSurface/IOSurfaceRef.h>
+#import <stdatomic.h>
 #import <mach/vm_page_size.h>
 
 @interface CSDisplay ()
@@ -198,6 +199,19 @@ whole:
 
 #pragma mark - GL
 
+/// UTM fork: UTM_SPICE_SYNC=1 restores the blocking host and, with it, the
+/// shadow copy here.
+static BOOL CSDisplayPresentsScanoutDirectly(void)
+{
+    static BOOL direct;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *v = getenv("UTM_SPICE_SYNC");
+        direct = !(v && v[0] == '1');
+    });
+    return direct;
+}
+
 static void cs_gl_scanout(SpiceDisplayChannel *channel, GParamSpec *pspec, gpointer data)
 {
     CSDisplay *self = (__bridge CSDisplay *)data;
@@ -226,6 +240,31 @@ static void cs_gl_draw(SpiceDisplayChannel *channel,
     SPICE_DEBUG("[CocoaSpice] %s",  __FUNCTION__);
 
     g_assert(self.isGLEnabled);
+    if (CSDisplayPresentsScanoutDirectly() && self.ready && self.glTexture) {
+        // UTM fork: the host (QEMU utm-present) no longer blocks the guest
+        // while a frame is on its way to the screen and does not touch the
+        // surface until we acknowledge, so present the surface itself and
+        // acknowledge once the frame is drawn: one full-screen copy less
+        // per frame, and no shadow texture.
+        // Exactly one acknowledgement per draw: normally when the frame has
+        // been drawn, but a view that is not drawing (UTM in the background)
+        // never calls back, so give up waiting after 100 ms.
+        self.presentTexture = nil;
+        NSMutableData *ackedStorage = [NSMutableData dataWithLength:sizeof(atomic_int)];
+        // the 100 ms fallback may outlive a disconnect
+        g_object_ref(channel);
+        void (^ack)(void) = ^{
+            if (atomic_exchange((atomic_int *)ackedStorage.mutableBytes, 1) == 0) {
+                [CSMain.sharedInstance asyncWith:^{
+                    spice_display_channel_gl_draw_done(channel);
+                    g_object_unref(channel);
+                }];
+            }
+        };
+        [self invalidateWithCompletion:ack];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC), dispatch_get_main_queue(), ack);
+        return;
+    }
     [self copyScanoutRect:CGRectMake(x, y, w, h) withCompletion:^{
         // `copyScanoutRect:withCompletion:` runs us on the SPICE context thread,
         // which is both where SPICE calls have to be made and where the
@@ -533,6 +572,12 @@ static void cs_gl_draw(SpiceDisplayChannel *channel,
 - (void)rebuildShadowTextureWithWidth:(NSUInteger)width height:(NSUInteger)height {
     MTLPixelFormat format = self.glTexture ? self.glTexture.pixelFormat
                                            : MTLPixelFormatBGRA8Unorm;
+    if (CSDisplayPresentsScanoutDirectly()) {
+        // presented directly, see cs_gl_draw
+        self.shadowTexture = nil;
+        self.presentTexture = nil;
+        return;
+    }
     if (self.shadowTexture.width == width && self.shadowTexture.height == height &&
         self.shadowTexture.pixelFormat == format) {
         // the next copy overwrites it in full, so the existing allocation is
