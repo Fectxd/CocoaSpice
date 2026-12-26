@@ -416,7 +416,9 @@ static matrix_float4x4 matrix_scale_translate(CGFloat scale, CGPoint translate)
 - (nullable id<MTLTexture>)_metalFXUpscale:(id<MTLTexture>)source
                                      scale:(CGFloat)scale
                              commandBuffer:(id<MTLCommandBuffer>)commandBuffer API_AVAILABLE(ios(16.0), macos(13.0)) {
-    if (!source || scale < 1.2 || scale > 4.0) {
+    // `!(a && b)` rather than `a || b`: a NaN scale (the view has no size yet
+    // while the VM boots) fails every comparison and must not get through
+    if (!source || !(scale >= 1.2 && scale <= 4.0) || source.width == 0 || source.height == 0) {
         return nil;
     }
     MTLPixelFormat format = source.pixelFormat;
@@ -426,7 +428,7 @@ static matrix_float4x4 matrix_scale_translate(CGFloat scale, CGPoint translate)
     }
     NSUInteger inW = source.width, inH = source.height;
     NSUInteger outW = (NSUInteger)llround(inW * scale), outH = (NSUInteger)llround(inH * scale);
-    if (outW > 8192 || outH > 8192) {
+    if (outW == 0 || outH == 0 || outW > 8192 || outH > 8192) {
         return nil;
     }
     if (!_mfxConfigured || _mfxInW != inW || _mfxInH != inH ||
