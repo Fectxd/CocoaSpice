@@ -16,6 +16,8 @@
 
 @import simd;
 @import MetalKit;
+@import MetalFX;
+@import os.log;
 
 #import "CSMetalRenderer.h"
 #import "CSRenderSource.h"
@@ -109,12 +111,21 @@ NS_ASSUME_NONNULL_END
 
     // The command Queue from which we'll obtain command buffers
     id<MTLCommandQueue> _commandQueue;
+
+    // UTM fork: MetalFX spatial upscaling (id: the type is iOS 16+)
+    id _mfxScaler;
+    id<MTLTexture> _mfxOutput;
+    NSUInteger _mfxInW, _mfxInH, _mfxOutW, _mfxOutH;
+    MTLPixelFormat _mfxFormat;
+    BOOL _mfxFailed;
+    BOOL _mfxConfigured;
 }
 
 @synthesize device = _device;
 @synthesize commandQueue = _commandQueue;
 @synthesize viewportOrigin = _viewportOrigin;
 @synthesize viewportScale = _viewportScale;
+@synthesize metalFXUpscaling = _metalFXUpscaling;
 
 /// Initialize with the MetalKit view from which we'll obtain our Metal device
 - (nonnull instancetype)initWithMetalKitView:(nonnull MTKView *)mtkView
@@ -298,8 +309,18 @@ static matrix_float4x4 matrix_scale_translate(CGFloat scale, CGPoint translate)
     id<MTLCommandBuffer> commandBuffer = [_commandQueue commandBuffer];
     commandBuffer.label = @"Draw Frame";
 
+    id<MTLTexture> upscaled = nil;
+    if (self.metalFXUpscaling) {
+        if (@available(iOS 16.0, macOS 13.0, *)) {
+            upscaled = [self _metalFXUpscale:sourceData.texture
+                                       scale:self.renderViewportScale
+                               commandBuffer:commandBuffer];
+        }
+    }
+
     [self _renderCommand:commandBuffer
               drawSource:sourceData
+             mainTexture:upscaled
           viewportOrigin:self.renderViewportOrigin
            viewportScale:self.renderViewportScale
             viewportSize:self.renderViewportSize
@@ -388,8 +409,80 @@ static matrix_float4x4 matrix_scale_translate(CGFloat scale, CGPoint translate)
     });
 }
 
+/// UTM fork: upscale `source` to the size it covers on screen with MetalFX,
+/// so the draw that follows samples it roughly 1:1. The texture coordinates
+/// are normalized, so the larger texture drops in for the original. Returns
+/// nil (draw the original) whenever MetalFX cannot or need not be used.
+- (nullable id<MTLTexture>)_metalFXUpscale:(id<MTLTexture>)source
+                                     scale:(CGFloat)scale
+                             commandBuffer:(id<MTLCommandBuffer>)commandBuffer API_AVAILABLE(ios(16.0), macos(13.0)) {
+    if (!source || scale < 1.2 || scale > 4.0) {
+        return nil;
+    }
+    MTLPixelFormat format = source.pixelFormat;
+    if (format != MTLPixelFormatBGRA8Unorm && format != MTLPixelFormatRGBA8Unorm &&
+        format != MTLPixelFormatRGBA16Float) {
+        return nil;
+    }
+    NSUInteger inW = source.width, inH = source.height;
+    NSUInteger outW = (NSUInteger)llround(inW * scale), outH = (NSUInteger)llround(inH * scale);
+    if (outW > 8192 || outH > 8192) {
+        return nil;
+    }
+    if (!_mfxConfigured || _mfxInW != inW || _mfxInH != inH ||
+        _mfxOutW != outW || _mfxOutH != outH || _mfxFormat != format) {
+        _mfxScaler = nil;
+        _mfxOutput = nil;
+        _mfxInW = inW; _mfxInH = inH; _mfxOutW = outW; _mfxOutH = outH; _mfxFormat = format;
+        _mfxFailed = NO;
+        _mfxConfigured = YES;
+        if ([MTLFXSpatialScalerDescriptor respondsToSelector:@selector(supportsDevice:)] &&
+            ![MTLFXSpatialScalerDescriptor supportsDevice:_device]) {
+            _mfxFailed = YES;
+        }
+        if (!_mfxFailed) {
+            MTLFXSpatialScalerDescriptor *desc = [[MTLFXSpatialScalerDescriptor alloc] init];
+            desc.inputWidth = inW;
+            desc.inputHeight = inH;
+            desc.outputWidth = outW;
+            desc.outputHeight = outH;
+            desc.colorTextureFormat = format;
+            desc.outputTextureFormat = format;
+            desc.colorProcessingMode = MTLFXSpatialScalerColorProcessingModePerceptual;
+            id<MTLFXSpatialScaler> scaler = [desc newSpatialScalerWithDevice:_device];
+            if (scaler) {
+                MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
+                                                                                              width:outW
+                                                                                             height:outH
+                                                                                          mipmapped:NO];
+                td.usage = scaler.outputTextureUsage;
+                td.storageMode = MTLStorageModePrivate;
+                _mfxOutput = [_device newTextureWithDescriptor:td];
+                _mfxScaler = _mfxOutput ? scaler : nil;
+            }
+            _mfxFailed = _mfxScaler == nil;
+        }
+        os_log(OS_LOG_DEFAULT, "utm-metalfx: %lux%lu -> %lux%lu %{public}s", (unsigned long)inW, (unsigned long)inH,
+               (unsigned long)outW, (unsigned long)outH, _mfxFailed ? "unavailable, using the sampler" : "enabled");
+    }
+    if (_mfxFailed) {
+        return nil;
+    }
+    id<MTLFXSpatialScaler> scaler = _mfxScaler;
+    if ((source.usage & scaler.colorTextureUsage) != scaler.colorTextureUsage) {
+        return nil;
+    }
+    scaler.colorTexture = source;
+    scaler.inputContentWidth = inW;
+    scaler.inputContentHeight = inH;
+    scaler.outputTexture = _mfxOutput;
+    [scaler encodeToCommandBuffer:commandBuffer];
+    return _mfxOutput;
+}
+
 - (BOOL)_renderCommand:(id<MTLCommandBuffer>)commandBuffer
             drawSource:(id<CSRenderSource>)source
+           mainTexture:(nullable id<MTLTexture>)mainTexture
         viewportOrigin:(CGPoint)viewportOrigin
          viewportScale:(CGFloat)viewportScale
           viewportSize:(vector_uint2)viewportSize
@@ -413,7 +506,7 @@ static matrix_float4x4 matrix_scale_translate(CGFloat scale, CGPoint translate)
             numVerticies:source.numVertices
                 hasAlpha:source.hasAlpha
               isInverted:source.isInverted
-                 texture:source.texture
+                 texture:mainTexture ?: source.texture
             viewportSize:viewportSize
                  sampler:sampler];
 
