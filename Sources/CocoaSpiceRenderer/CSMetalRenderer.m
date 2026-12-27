@@ -126,6 +126,7 @@ NS_ASSUME_NONNULL_END
     NSMutableDictionary<NSString *, id<MTLRenderPipelineState>> *_upPipelines;
     id<MTLTexture> _upLuma, _upInt, _upLumaOut, _upOut, _ravuLUT;
     BOOL _upFailed;
+    NSString *_upLastPath;
 }
 
 @synthesize device = _device;
@@ -526,11 +527,25 @@ static matrix_float4x4 matrix_scale_translate(CGFloat scale, CGPoint translate)
     return _ravuLUT;
 }
 
+/// Log which path actually runs whenever it changes (RAVU needs an exact 2x)
+- (void)_upNote:(NSString *)path from:(id<MTLTexture>)source to:(NSUInteger)w by:(NSUInteger)h scale:(CGFloat)scale {
+    NSString *line = [NSString stringWithFormat:@"%@ %lux%lu -> %lux%lu (scale %.3f)", path,
+                      (unsigned long)source.width, (unsigned long)source.height,
+                      (unsigned long)w, (unsigned long)h, scale];
+    if (![_upLastPath isEqualToString:line]) {
+        _upLastPath = line;
+        NSLog(@"utm-upscale: %@", line);
+    }
+}
+
 - (nullable id<MTLTexture>)_shaderUpscale:(id<MTLTexture>)source
                                      mode:(NSInteger)mode
                                     scale:(CGFloat)scale
                             commandBuffer:(id<MTLCommandBuffer>)commandBuffer {
     if (_upFailed || !source || !(scale >= 1.2 && scale <= 4.0) || source.width == 0 || source.height == 0) {
+        if (source && !_upFailed) {
+            [self _upNote:@"none (scale outside 1.2-4)" from:source to:source.width by:source.height scale:scale];
+        }
         return nil;
     }
     MTLPixelFormat format = source.pixelFormat;
@@ -549,6 +564,7 @@ static matrix_float4x4 matrix_scale_translate(CGFloat scale, CGPoint translate)
             [self _upPass:commandBuffer fragment:@(CSRAVU_passes[0].function) target:inter inputs:@[luma, lut]] &&
             [self _upPass:commandBuffer fragment:@(CSRAVU_passes[1].function) target:lumaOut inputs:@[luma, inter]] &&
             [self _upPass:commandBuffer fragment:@"cs_upscale_merge_luma" target:out inputs:@[source, lumaOut]]) {
+            [self _upNote:@"RAVU" from:source to:w * 2 by:h * 2 scale:scale];
             return out;
         }
         NSLog(@"utm-upscale: RAVU unavailable, using Lanczos");
@@ -561,6 +577,8 @@ static matrix_float4x4 matrix_scale_translate(CGFloat scale, CGPoint translate)
     }
     id<MTLTexture> out = [self _upTexture:&_upOut width:outW height:outH format:format];
     if (out && [self _upPass:commandBuffer fragment:@"cs_upscale_lanczos" target:out inputs:@[source]]) {
+        [self _upNote:(mode == CSMetalRendererUpscalerRAVU ? @"Lanczos (not exactly 2x, RAVU idle)" : @"Lanczos")
+                 from:source to:outW by:outH scale:scale];
         return out;
     }
     _upFailed = YES;
