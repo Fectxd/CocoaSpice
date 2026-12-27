@@ -143,6 +143,15 @@ h += license_lines
 h.append('#pragma once\n#include <stdint.h>\n')
 for t in textures:
     raw = bytes.fromhex(t['data'])
+    # mpv uploads //!TEXTURE data as host floats and converts it to the
+    # declared format itself: an "rgba16f" LUT arrives as 32-bit floats
+    # (16 bytes per texel).  Convert here, so the C array matches the format.
+    texels = t['w'] * t['h']
+    if t['fmt'] == 'rgba16f' and len(raw) == texels * 16:
+        vals = struct.unpack('<%df' % (texels * 4), raw)
+        raw = struct.pack('<%de' % (texels * 4), *vals)
+    elif t['fmt'] == 'rgba16f' and len(raw) != texels * 8:
+        raise SystemExit('unexpected LUT size %d for %s' % (len(raw), t['name']))
     h.append('static const uint32_t %s_%s_w = %d, %s_%s_h = %d; // %s' %
              (prefix, t['name'], t['w'], prefix, t['name'], t['h'], t['fmt']))
     h.append('static const uint8_t %s_%s_data[%d] = {' % (prefix, t['name'], len(raw)))
