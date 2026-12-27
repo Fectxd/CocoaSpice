@@ -34,9 +34,18 @@ NS_ASSUME_NONNULL_BEGIN
 /// @param downscaler Downscaler to use
 - (void)changeUpscaler:(MTLSamplerMinMagFilter)upscaler downscaler:(MTLSamplerMinMagFilter)downscaler;
 
-/// UTM fork: upscale the display with MetalFX (spatial) before drawing it,
-/// instead of relying on the sampler alone. Only takes effect where MetalFX
-/// is available (iOS 16 / macOS 13) and the image is enlarged by 1.2x-4x.
+/// UTM fork: how the display is enlarged before it is drawn, when it is
+/// enlarged by 1.2x-4x (otherwise the sampler alone is used).
+typedef NS_ENUM(NSInteger, CSMetalRendererUpscaler) {
+    CSMetalRendererUpscalerNone = 0,     ///< sampler only (linear / nearest)
+    CSMetalRendererUpscalerMetalFX = 1,  ///< MetalFX spatial (iOS 16 / macOS 13)
+    CSMetalRendererUpscalerLanczos = 2,  ///< Lanczos-3 with anti-ringing
+    CSMetalRendererUpscalerRAVU = 3,     ///< RAVU-lite for exact 2x (text, thin strokes); Lanczos otherwise
+};
+
+@property (nonatomic) CSMetalRendererUpscaler upscaler;
+
+/// Same as `upscaler = CSMetalRendererUpscalerMetalFX` (kept for older callers).
 @property (nonatomic) BOOL metalFXUpscaling;
 
 @end

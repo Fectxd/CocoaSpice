@@ -26,6 +26,7 @@
 // Header shared between C code here, which executes Metal API commands, and .metal files, which
 //   uses these types as inputs to the shaders
 #import "CSShaderTypes.h"
+#import "CSUpscaleRAVU.h"
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -119,13 +120,27 @@ NS_ASSUME_NONNULL_END
     MTLPixelFormat _mfxFormat;
     BOOL _mfxFailed;
     BOOL _mfxConfigured;
+
+    // UTM fork: shader upscalers (CSUpscale.metal)
+    id<MTLLibrary> _library;
+    NSMutableDictionary<NSString *, id<MTLRenderPipelineState>> *_upPipelines;
+    id<MTLTexture> _upLuma, _upInt, _upLumaOut, _upOut, _ravuLUT;
+    BOOL _upFailed;
 }
 
 @synthesize device = _device;
 @synthesize commandQueue = _commandQueue;
 @synthesize viewportOrigin = _viewportOrigin;
 @synthesize viewportScale = _viewportScale;
-@synthesize metalFXUpscaling = _metalFXUpscaling;
+@synthesize upscaler = _upscaler;
+
+- (BOOL)metalFXUpscaling {
+    return _upscaler == CSMetalRendererUpscalerMetalFX;
+}
+
+- (void)setMetalFXUpscaling:(BOOL)metalFXUpscaling {
+    _upscaler = metalFXUpscaling ? CSMetalRendererUpscalerMetalFX : CSMetalRendererUpscalerNone;
+}
 
 /// Initialize with the MetalKit view from which we'll obtain our Metal device
 - (nonnull instancetype)initWithMetalKitView:(nonnull MTKView *)mtkView
@@ -149,6 +164,8 @@ NS_ASSUME_NONNULL_END
         NSBundle *bundle = [NSBundle bundleWithURL:modulePath];
         id<MTLLibrary> defaultLibrary = [_device newDefaultLibraryWithBundle:bundle error:&error];
         NSAssert(defaultLibrary, @"Failed to get library from bundle: %@", error);
+        _library = defaultLibrary;
+        _upPipelines = [NSMutableDictionary dictionary];
 
         // Load the vertex function from the library
         id<MTLFunction> vertexFunction = [defaultLibrary newFunctionWithName:@"vertexShader"];
@@ -310,12 +327,23 @@ static matrix_float4x4 matrix_scale_translate(CGFloat scale, CGPoint translate)
     commandBuffer.label = @"Draw Frame";
 
     id<MTLTexture> upscaled = nil;
-    if (self.metalFXUpscaling) {
+    switch (self.upscaler) {
+    case CSMetalRendererUpscalerMetalFX:
         if (@available(iOS 16.0, macOS 13.0, *)) {
             upscaled = [self _metalFXUpscale:sourceData.texture
                                        scale:self.renderViewportScale
                                commandBuffer:commandBuffer];
         }
+        break;
+    case CSMetalRendererUpscalerLanczos:
+    case CSMetalRendererUpscalerRAVU:
+        upscaled = [self _shaderUpscale:sourceData.texture
+                                   mode:self.upscaler
+                                  scale:self.renderViewportScale
+                          commandBuffer:commandBuffer];
+        break;
+    default:
+        break;
     }
 
     [self _renderCommand:commandBuffer
@@ -407,6 +435,136 @@ static matrix_float4x4 matrix_scale_translate(CGFloat scale, CGPoint translate)
         self.renderSourceData = nil;
         self.renderNeedsUpdate = NO;
     });
+}
+
+/// UTM fork: shader upscalers.  Lanczos-3 with anti-ringing at any scale; RAVU
+/// (mpv-prescalers, trained for exactly 2x, good on text and thin strokes) on
+/// the luma of an exact 2x upscale, falling back to Lanczos otherwise.  The
+/// result is the size the image covers on screen, so the draw that follows
+/// samples it about 1:1.  Returns nil (draw the original) on any failure.
+- (nullable id<MTLRenderPipelineState>)_upPipeline:(NSString *)fragment format:(MTLPixelFormat)format {
+    NSString *key = [NSString stringWithFormat:@"%@/%lu", fragment, (unsigned long)format];
+    id<MTLRenderPipelineState> pipeline = _upPipelines[key];
+    if (pipeline) {
+        return pipeline;
+    }
+    id<MTLFunction> vs = [_library newFunctionWithName:@"cs_upscale_vs"];
+    id<MTLFunction> fs = [_library newFunctionWithName:fragment];
+    if (!vs || !fs) {
+        NSLog(@"utm-upscale: shader %@ missing", fragment);
+        return nil;
+    }
+    MTLRenderPipelineDescriptor *desc = [[MTLRenderPipelineDescriptor alloc] init];
+    desc.vertexFunction = vs;
+    desc.fragmentFunction = fs;
+    desc.colorAttachments[0].pixelFormat = format;
+    NSError *error = nil;
+    pipeline = [_device newRenderPipelineStateWithDescriptor:desc error:&error];
+    if (!pipeline) {
+        NSLog(@"utm-upscale: pipeline %@ failed: %@", fragment, error);
+        return nil;
+    }
+    _upPipelines[key] = pipeline;
+    return pipeline;
+}
+
+- (nullable id<MTLTexture>)_upTexture:(id<MTLTexture> __strong *)slot
+                                width:(NSUInteger)width
+                               height:(NSUInteger)height
+                               format:(MTLPixelFormat)format {
+    id<MTLTexture> texture = *slot;
+    if (texture && texture.width == width && texture.height == height && texture.pixelFormat == format) {
+        return texture;
+    }
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
+                                                                                    width:width
+                                                                                   height:height
+                                                                                mipmapped:NO];
+    desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    desc.storageMode = MTLStorageModePrivate;
+    *slot = [_device newTextureWithDescriptor:desc];
+    return *slot;
+}
+
+- (BOOL)_upPass:(id<MTLCommandBuffer>)commandBuffer
+       fragment:(NSString *)fragment
+         target:(id<MTLTexture>)target
+         inputs:(NSArray<id<MTLTexture>> *)inputs {
+    id<MTLRenderPipelineState> pipeline = [self _upPipeline:fragment format:target.pixelFormat];
+    if (!pipeline || !target) {
+        return NO;
+    }
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = target;
+    pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> encoder = [commandBuffer renderCommandEncoderWithDescriptor:pass];
+    encoder.label = fragment;
+    [encoder setRenderPipelineState:pipeline];
+    for (NSUInteger i = 0; i < inputs.count; i++) {
+        [encoder setFragmentTexture:inputs[i] atIndex:i];
+    }
+    [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [encoder endEncoding];
+    return YES;
+}
+
+- (nullable id<MTLTexture>)_ravuLUT {
+    if (!_ravuLUT) {
+        MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
+                                                                                        width:CSRAVU_ravu_lite_lut3_w
+                                                                                       height:CSRAVU_ravu_lite_lut3_h
+                                                                                    mipmapped:NO];
+        desc.usage = MTLTextureUsageShaderRead;
+        desc.storageMode = MTLStorageModeShared;
+        _ravuLUT = [_device newTextureWithDescriptor:desc];
+        [_ravuLUT replaceRegion:MTLRegionMake2D(0, 0, CSRAVU_ravu_lite_lut3_w, CSRAVU_ravu_lite_lut3_h)
+                    mipmapLevel:0
+                      withBytes:CSRAVU_ravu_lite_lut3_data
+                    bytesPerRow:CSRAVU_ravu_lite_lut3_w * 8];
+    }
+    return _ravuLUT;
+}
+
+- (nullable id<MTLTexture>)_shaderUpscale:(id<MTLTexture>)source
+                                     mode:(NSInteger)mode
+                                    scale:(CGFloat)scale
+                            commandBuffer:(id<MTLCommandBuffer>)commandBuffer {
+    if (_upFailed || !source || !(scale >= 1.2 && scale <= 4.0) || source.width == 0 || source.height == 0) {
+        return nil;
+    }
+    MTLPixelFormat format = source.pixelFormat;
+    if (format != MTLPixelFormatBGRA8Unorm && format != MTLPixelFormatRGBA8Unorm) {
+        return nil;
+    }
+    NSUInteger w = source.width, h = source.height;
+    if (mode == CSMetalRendererUpscalerRAVU && fabs(scale - 2.0) < 0.05) {
+        id<MTLTexture> lut = [self _ravuLUT];
+        id<MTLTexture> luma = [self _upTexture:&_upLuma width:w height:h format:MTLPixelFormatR16Float];
+        id<MTLTexture> inter = [self _upTexture:&_upInt width:w height:h format:MTLPixelFormatRGBA16Float];
+        id<MTLTexture> lumaOut = [self _upTexture:&_upLumaOut width:w * 2 height:h * 2 format:MTLPixelFormatR16Float];
+        id<MTLTexture> out = [self _upTexture:&_upOut width:w * 2 height:h * 2 format:format];
+        if (lut && luma && inter && lumaOut && out &&
+            [self _upPass:commandBuffer fragment:@"cs_upscale_luma" target:luma inputs:@[source]] &&
+            [self _upPass:commandBuffer fragment:@(CSRAVU_passes[0].function) target:inter inputs:@[luma, lut]] &&
+            [self _upPass:commandBuffer fragment:@(CSRAVU_passes[1].function) target:lumaOut inputs:@[luma, inter]] &&
+            [self _upPass:commandBuffer fragment:@"cs_upscale_merge_luma" target:out inputs:@[source, lumaOut]]) {
+            return out;
+        }
+        NSLog(@"utm-upscale: RAVU unavailable, using Lanczos");
+        _upFailed = YES;
+        return nil;
+    }
+    NSUInteger outW = (NSUInteger)llround(w * scale), outH = (NSUInteger)llround(h * scale);
+    if (outW == 0 || outH == 0 || outW > 8192 || outH > 8192) {
+        return nil;
+    }
+    id<MTLTexture> out = [self _upTexture:&_upOut width:outW height:outH format:format];
+    if (out && [self _upPass:commandBuffer fragment:@"cs_upscale_lanczos" target:out inputs:@[source]]) {
+        return out;
+    }
+    _upFailed = YES;
+    return nil;
 }
 
 /// UTM fork: upscale `source` to the size it covers on screen with MetalFX,
