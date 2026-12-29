@@ -20,7 +20,8 @@ let package = Package(
             name: "CocoaSpiceRenderer",
             dependencies: [],
             resources: [
-                .process("CSShaders.metal")]),
+                .process("CSShaders.metal"),
+                .process("CSUpscale.metal")]),
         .target(
             name: "CocoaSpice",
             dependencies: ["CocoaSpiceRenderer"],
